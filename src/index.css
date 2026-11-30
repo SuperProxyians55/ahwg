@@ -1,1 +1,16 @@
 @import "tailwindcss";
+
+@keyframes goalFlash {
+  0% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+* {
+  -webkit-tap-highlight-color: transparent;
+}
+
+body {
+  overflow: hidden;
+  margin: 0;
+  padding: 0;
+}
