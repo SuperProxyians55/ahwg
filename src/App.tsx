@@ -13,11 +13,16 @@ interface Puck {
   vy: number;
   radius: number;
   maxSpeed: number;
+  spin: number; // angular velocity for visual spin
 }
 
 interface Paddle {
   x: number;
   y: number;
+  prevX: number;
+  prevY: number;
+  vx: number;
+  vy: number;
   radius: number;
 }
 
@@ -30,6 +35,7 @@ interface Particle {
   alpha: number;
   color: string;
   life: number;
+  maxLife: number;
 }
 
 interface TrailParticle {
@@ -38,6 +44,16 @@ interface TrailParticle {
   radius: number;
   alpha: number;
   life: number;
+  color: string;
+}
+
+interface ShockwaveParticle {
+  x: number;
+  y: number;
+  radius: number;
+  maxRadius: number;
+  alpha: number;
+  color: string;
 }
 
 type Difficulty = 'easy' | 'medium' | 'hard';
@@ -51,6 +67,16 @@ const DIFFICULTIES: Record<Difficulty, { speed: number; reaction: number; predic
 const PUCK_RADIUS_RATIO = 0.035;
 const PADDLE_RADIUS_RATIO = 0.055;
 const GOAL_WIDTH_RATIO = 0.3;
+
+// Physics constants
+const FRICTION = 0.997; // very low friction - puck keeps moving
+const WALL_BOUNCE = 0.95; // walls preserve most energy
+const HIT_BOOST = 1.8; // multiplier for paddle velocity transfer
+const MIN_HIT_SPEED = 3; // minimum puck speed after paddle hit
+const MAX_PUCK_SPEED_RATIO = 0.035; // max speed as ratio of canvas width
+const PADDLE_SMOOTHING = 0.35; // how fast paddle follows mouse
+const VELOCITY_TRANSFER = 0.75; // how much paddle velocity transfers to puck
+const ANGULAR_INFLUENCE = 0.4; // offset from center affects angle
 
 function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -68,8 +94,9 @@ function App() {
     parseInt(localStorage.getItem('airHockeyGamesPlayed') || '0')
   );
   const [goalFlash, setGoalFlash] = useState<'player' | 'ai' | null>(null);
+  const [lastHitPower, setLastHitPower] = useState(0);
 
-  // Game state refs (mutable, not triggering re-renders)
+  // Game state refs
   const gameStateRef = useRef({
     paused: false,
     playerScore: 0,
@@ -79,11 +106,14 @@ function App() {
     goalTimer: 0,
     particles: [] as Particle[],
     trailParticles: [] as TrailParticle[],
+    shockwaves: [] as ShockwaveParticle[],
+    hitPower: 0,
+    screenShake: { x: 0, y: 0, intensity: 0 },
   });
 
-  const puckRef = useRef<Puck>({ x: 0, y: 0, vx: 0, vy: 0, radius: 0, maxSpeed: 0 });
-  const playerPaddleRef = useRef<Paddle>({ x: 0, y: 0, radius: 0 });
-  const aiPaddleRef = useRef<Paddle>({ x: 0, y: 0, radius: 0 });
+  const puckRef = useRef<Puck>({ x: 0, y: 0, vx: 0, vy: 0, radius: 0, maxSpeed: 0, spin: 0 });
+  const playerPaddleRef = useRef<Paddle>({ x: 0, y: 0, prevX: 0, prevY: 0, vx: 0, vy: 0, radius: 0 });
+  const aiPaddleRef = useRef<Paddle>({ x: 0, y: 0, prevX: 0, prevY: 0, vx: 0, vy: 0, radius: 0 });
   const mousePosRef = useRef<Vec2>({ x: 0, y: 0 });
   const canvasSizeRef = useRef({ w: 0, h: 0 });
 
@@ -91,8 +121,8 @@ function App() {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
-    const maxW = Math.min(400, window.innerWidth - 30);
-    const maxH = Math.min(600, window.innerHeight - 240);
+    const maxW = Math.min(420, window.innerWidth - 30);
+    const maxH = Math.min(620, window.innerHeight - 250);
     const ratio = 2 / 3;
 
     let w = maxW;
@@ -116,21 +146,30 @@ function App() {
     puckRef.current = {
       x: w / 2,
       y: h / 2,
-      vx: (Math.random() - 0.5) * 3,
+      vx: (Math.random() - 0.5) * 2,
       vy: (Math.random() > 0.5 ? 1 : -1) * 2,
       radius: pr,
-      maxSpeed: w * 0.02,
+      maxSpeed: w * MAX_PUCK_SPEED_RATIO,
+      spin: 0,
     };
 
     playerPaddleRef.current = {
       x: w / 2,
       y: h * 0.82,
+      prevX: w / 2,
+      prevY: h * 0.82,
+      vx: 0,
+      vy: 0,
       radius: pdr,
     };
 
     aiPaddleRef.current = {
       x: w / 2,
       y: h * 0.18,
+      prevX: w / 2,
+      prevY: h * 0.18,
+      vx: 0,
+      vy: 0,
       radius: pdr,
     };
 
@@ -138,8 +177,11 @@ function App() {
 
     gameStateRef.current.particles = [];
     gameStateRef.current.trailParticles = [];
+    gameStateRef.current.shockwaves = [];
     gameStateRef.current.goalScored = false;
     gameStateRef.current.goalTimer = 0;
+    gameStateRef.current.hitPower = 0;
+    gameStateRef.current.screenShake = { x: 0, y: 0, intensity: 0 };
   }, []);
 
   const resetPuck = useCallback((direction: number) => {
@@ -147,13 +189,15 @@ function App() {
     puckRef.current.x = w / 2;
     puckRef.current.y = h / 2;
     puckRef.current.vx = (Math.random() - 0.5) * 2;
-    puckRef.current.vy = direction * 2;
+    puckRef.current.vy = direction * 2.5;
+    puckRef.current.spin = 0;
   }, []);
 
-  const addParticles = useCallback((x: number, y: number, color: string, count: number) => {
+  const addParticles = useCallback((x: number, y: number, color: string, count: number, speedMult = 1) => {
     for (let i = 0; i < count; i++) {
       const angle = Math.random() * Math.PI * 2;
-      const speed = Math.random() * 3 + 1;
+      const speed = (Math.random() * 4 + 2) * speedMult;
+      const life = 20 + Math.random() * 15;
       gameStateRef.current.particles.push({
         x, y,
         vx: Math.cos(angle) * speed,
@@ -161,11 +205,30 @@ function App() {
         radius: Math.random() * 3 + 1,
         alpha: 1,
         color,
-        life: 20 + Math.random() * 10,
+        life,
+        maxLife: life,
       });
     }
   }, []);
 
+  const addShockwave = useCallback((x: number, y: number, color: string, maxRadius: number) => {
+    gameStateRef.current.shockwaves.push({
+      x, y,
+      radius: 5,
+      maxRadius,
+      alpha: 0.8,
+      color,
+    });
+  }, []);
+
+  const addScreenShake = useCallback((intensity: number) => {
+    gameStateRef.current.screenShake.intensity = Math.min(
+      gameStateRef.current.screenShake.intensity + intensity,
+      8
+    );
+  }, []);
+
+  // Enhanced paddle collision with vector-based momentum transfer
   const checkPaddleCollision = useCallback((paddle: Paddle, isPlayer: boolean) => {
     const puck = puckRef.current;
     const dx = puck.x - paddle.x;
@@ -174,27 +237,102 @@ function App() {
     const minDist = puck.radius + paddle.radius;
 
     if (dist < minDist && dist > 0) {
-      const angle = Math.atan2(dy, dx);
-      puck.x = paddle.x + Math.cos(angle) * minDist;
-      puck.y = paddle.y + Math.sin(angle) * minDist;
-
+      // Separate objects
+      const overlap = minDist - dist;
       const nx = dx / dist;
       const ny = dy / dist;
+      puck.x += nx * overlap;
+      puck.y += ny * overlap;
 
-      const hitPower = 1.3;
-      const currentSpeed = Math.sqrt(puck.vx * puck.vx + puck.vy * puck.vy);
-      puck.vx = nx * currentSpeed * hitPower;
-      puck.vy = ny * currentSpeed * hitPower;
+      // Calculate collision normal (from paddle center to puck center)
+      const collisionAngle = Math.atan2(dy, dx);
 
-      const newSpeed = Math.sqrt(puck.vx * puck.vx + puck.vy * puck.vy);
-      if (newSpeed < 2) {
-        puck.vx = (puck.vx / newSpeed) * 2;
-        puck.vy = (puck.vy / newSpeed) * 2;
+      // --- VECTOR-BASED MOMENTUM TRANSFER ---
+      // Get paddle velocity (how fast the paddle is moving)
+      const paddleSpeed = Math.sqrt(paddle.vx * paddle.vx + paddle.vy * paddle.vy);
+
+      // Base puck speed from its current velocity
+      const puckSpeed = Math.sqrt(puck.vx * puck.vx + puck.vy * puck.vy);
+
+      // Direction away from paddle (collision normal)
+      const deflectX = nx;
+      const deflectY = ny;
+
+      // Angular influence: offset from paddle center creates sideways deflection
+      const contactOffsetX = (puck.x - paddle.x) / minDist;
+      const contactOffsetY = (puck.y - paddle.y) / minDist;
+      // Perpendicular to the normal for angular effect
+      const perpX = -ny;
+      const perpY = nx;
+      const angularOffset = contactOffsetX * perpX + contactOffsetY * perpY;
+
+      // Transfer paddle velocity vector to puck
+      // The paddle's velocity gets projected onto the collision direction
+      const paddleVelDotNormal = paddle.vx * nx + paddle.vy * ny;
+      const paddleVelDotPerp = paddle.vx * perpX + paddle.vy * perpY;
+
+      // New puck velocity = deflection direction * (current speed + paddle impact)
+      // Plus angular component from where on the paddle it was hit
+      const impactSpeed = Math.max(paddleVelDotNormal, 0) * VELOCITY_TRANSFER;
+      const angularComponent = paddleVelDotPerp * ANGULAR_INFLUENCE + angularOffset * paddleSpeed * 0.3;
+
+      // Combine: base deflection + paddle momentum + angular spin
+      const baseSpeed = Math.max(puckSpeed * 0.6, MIN_HIT_SPEED);
+      const totalSpeed = baseSpeed + impactSpeed * HIT_BOOST;
+
+      // Apply spin from paddle movement
+      puck.spin = angularComponent * 0.15 + (paddle.vx * ny - paddle.vy * nx) * 0.02;
+
+      puck.vx = deflectX * totalSpeed + perpX * angularComponent;
+      puck.vy = deflectY * totalSpeed + perpY * angularComponent;
+
+      // Ensure minimum speed after hit
+      const finalSpeed = Math.sqrt(puck.vx * puck.vx + puck.vy * puck.vy);
+      if (finalSpeed < MIN_HIT_SPEED) {
+        puck.vx = (puck.vx / (finalSpeed || 1)) * MIN_HIT_SPEED;
+        puck.vy = (puck.vy / (finalSpeed || 1)) * MIN_HIT_SPEED;
       }
 
-      addParticles(puck.x, puck.y, isPlayer ? '#00d2ff' : '#ff6b6b', 8);
+      // Clamp to max speed (but allow brief overshoot for power hits)
+      const overMax = finalSpeed > puck.maxSpeed * 1.3;
+      if (overMax) {
+        const dampen = (puck.maxSpeed * 1.3) / finalSpeed;
+        puck.vx *= dampen;
+        puck.vy *= dampen;
+      }
+
+      // Calculate hit power for visual effects
+      const hitPower = paddleSpeed * 0.5 + impactSpeed;
+      gameStateRef.current.hitPower = hitPower;
+      setLastHitPower(Math.min(hitPower, 20));
+
+      // Visual effects based on hit intensity
+      const particleCount = Math.min(Math.floor(5 + hitPower * 3), 25);
+      const particleSpeed = 1 + hitPower * 0.3;
+      addParticles(
+        puck.x - nx * puck.radius,
+        puck.y - ny * puck.radius,
+        isPlayer ? '#00d2ff' : '#ff6b6b',
+        particleCount,
+        particleSpeed
+      );
+
+      // Shockwave for powerful hits
+      if (hitPower > 3) {
+        addShockwave(
+          puck.x - nx * puck.radius,
+          puck.y - ny * puck.radius,
+          isPlayer ? '#00d2ff' : '#ff6b6b',
+          30 + hitPower * 5
+        );
+      }
+
+      // Screen shake for very powerful hits
+      if (hitPower > 5) {
+        addScreenShake(hitPower * 0.4);
+      }
     }
-  }, [addParticles]);
+  }, [addParticles, addShockwave, addScreenShake]);
 
   const updatePuck = useCallback(() => {
     const gs = gameStateRef.current;
@@ -206,30 +344,50 @@ function App() {
     const goalLeft = (w - goalWidth) / 2;
     const goalRight = goalLeft + goalWidth;
 
-    // Friction
-    puck.vx *= 0.998;
-    puck.vy *= 0.998;
+    // Apply spin as slight curve (Magnus effect simulation)
+    if (Math.abs(puck.spin) > 0.001) {
+      const speed = Math.sqrt(puck.vx * puck.vx + puck.vy * puck.vy);
+      if (speed > 0.5) {
+        // Perpendicular force from spin
+        const perpX = -puck.vy / speed;
+        const perpY = puck.vx / speed;
+        puck.vx += perpX * puck.spin * 0.3;
+        puck.vy += perpY * puck.spin * 0.3;
+      }
+      // Spin decays
+      puck.spin *= 0.98;
+    }
 
-    // Speed limit
+    // Very light friction
+    puck.vx *= FRICTION;
+    puck.vy *= FRICTION;
+
+    // Speed limit (soft cap - allows brief overshoot)
     const speed = Math.sqrt(puck.vx * puck.vx + puck.vy * puck.vy);
     if (speed > puck.maxSpeed) {
-      puck.vx = (puck.vx / speed) * puck.maxSpeed;
-      puck.vy = (puck.vy / speed) * puck.maxSpeed;
+      const excess = speed - puck.maxSpeed;
+      const dampen = (puck.maxSpeed + excess * 0.1) / speed;
+      puck.vx *= dampen;
+      puck.vy *= dampen;
     }
 
     puck.x += puck.vx;
     puck.y += puck.vy;
 
-    // Wall collisions
+    // Wall collisions with energy preservation
     if (puck.x - puck.radius < 0) {
       puck.x = puck.radius;
-      puck.vx = Math.abs(puck.vx) * 0.9;
-      addParticles(puck.x, puck.y, '#fff', 3);
+      puck.vx = Math.abs(puck.vx) * WALL_BOUNCE;
+      puck.spin += puck.vy * 0.02; // walls add spin
+      addParticles(puck.x, puck.y, '#7b2ff7', 4, 0.8);
+      if (speed > 5) addScreenShake(speed * 0.2);
     }
     if (puck.x + puck.radius > w) {
       puck.x = w - puck.radius;
-      puck.vx = -Math.abs(puck.vx) * 0.9;
-      addParticles(puck.x, puck.y, '#fff', 3);
+      puck.vx = -Math.abs(puck.vx) * WALL_BOUNCE;
+      puck.spin -= puck.vy * 0.02;
+      addParticles(puck.x, puck.y, '#7b2ff7', 4, 0.8);
+      if (speed > 5) addScreenShake(speed * 0.2);
     }
 
     // Top wall (AI goal)
@@ -245,11 +403,15 @@ function App() {
           setHighScore(gs.playerScore);
           localStorage.setItem('airHockeyHighScore', gs.playerScore.toString());
         }
+        // Goal explosion
+        addParticles(puck.x, puck.y, '#00d2ff', 30, 2);
+        addShockwave(puck.x, puck.y, '#00d2ff', 80);
+        addScreenShake(6);
         return;
       } else {
         puck.y = puck.radius;
-        puck.vy = Math.abs(puck.vy) * 0.9;
-        addParticles(puck.x, puck.y, '#fff', 3);
+        puck.vy = Math.abs(puck.vy) * WALL_BOUNCE;
+        addParticles(puck.x, puck.y, '#7b2ff7', 4, 0.8);
       }
     }
 
@@ -262,11 +424,14 @@ function App() {
         setAiScore(gs.aiScore);
         setGoalFlash('ai');
         setTimeout(() => setGoalFlash(null), 600);
+        addParticles(puck.x, puck.y, '#ff6b6b', 30, 2);
+        addShockwave(puck.x, puck.y, '#ff6b6b', 80);
+        addScreenShake(6);
         return;
       } else {
         puck.y = h - puck.radius;
-        puck.vy = -Math.abs(puck.vy) * 0.9;
-        addParticles(puck.x, puck.y, '#fff', 3);
+        puck.vy = -Math.abs(puck.vy) * WALL_BOUNCE;
+        addParticles(puck.x, puck.y, '#7b2ff7', 4, 0.8);
       }
     }
 
@@ -274,17 +439,20 @@ function App() {
     checkPaddleCollision(playerPaddleRef.current, true);
     checkPaddleCollision(aiPaddleRef.current, false);
 
-    // Trail particles
-    if (speed > 1.5) {
+    // Trail particles based on speed
+    const currentSpeed = Math.sqrt(puck.vx * puck.vx + puck.vy * puck.vy);
+    if (currentSpeed > 1) {
+      const trailColor = currentSpeed > 8 ? '#ff6b6b' : currentSpeed > 5 ? '#ffa500' : '#ffffff';
       gs.trailParticles.push({
         x: puck.x,
         y: puck.y,
-        radius: puck.radius * 0.5,
-        alpha: 0.4,
-        life: 15,
+        radius: puck.radius * (0.3 + currentSpeed * 0.03),
+        alpha: Math.min(0.5, currentSpeed * 0.05),
+        life: 10 + currentSpeed,
+        color: trailColor,
       });
     }
-  }, [addParticles, checkPaddleCollision, highScore]);
+  }, [addParticles, addShockwave, addScreenShake, checkPaddleCollision, highScore]);
 
   const updateAI = useCallback(() => {
     const diff = DIFFICULTIES[gameStateRef.current.difficulty];
@@ -292,23 +460,42 @@ function App() {
     const puck = puckRef.current;
     const ai = aiPaddleRef.current;
 
+    // Store previous position for velocity tracking
+    ai.prevX = ai.x;
+    ai.prevY = ai.y;
+
     let targetX: number, targetY: number;
 
     if (puck.vy < 0) {
-      const timeToReach = (ai.y - puck.y) / (-puck.vy || 1);
+      // Puck moving toward AI - predict where it will be
+      const timeToReach = Math.max((ai.y - puck.y) / (-puck.vy || 1), 0);
       const predictedX = puck.x + puck.vx * timeToReach * diff.predict;
+      // Add some randomness based on difficulty
       targetX = predictedX + (Math.random() - 0.5) * diff.error;
       targetY = h * 0.15;
+
+      // Aggressive: move forward to intercept
+      if (puck.y < h * 0.4 && diff.predict > 0.5) {
+        targetY = Math.min(puck.y - 20, h * 0.35);
+      }
     } else {
+      // Puck moving away - return to defensive position
       targetX = w / 2 + (Math.random() - 0.5) * diff.error;
       targetY = h * 0.18;
     }
 
+    // Clamp target within AI's half
     targetX = Math.max(ai.radius, Math.min(w - ai.radius, targetX));
     targetY = Math.max(ai.radius, Math.min(h / 2 - ai.radius, targetY));
 
-    ai.x += (targetX - ai.x) * diff.reaction;
-    ai.y += (targetY - ai.y) * diff.reaction;
+    // Move toward target with difficulty-based speed
+    const moveSpeed = diff.reaction * (1 + diff.speed * 10);
+    ai.x += (targetX - ai.x) * moveSpeed;
+    ai.y += (targetY - ai.y) * moveSpeed;
+
+    // Calculate AI paddle velocity (for physics transfer)
+    ai.vx = ai.x - ai.prevX;
+    ai.vy = ai.y - ai.prevY;
   }, []);
 
   const updatePlayer = useCallback(() => {
@@ -316,30 +503,62 @@ function App() {
     const paddle = playerPaddleRef.current;
     const mouse = mousePosRef.current;
 
-    paddle.x += (mouse.x - paddle.x) * 0.3;
-    paddle.y += (mouse.y - paddle.y) * 0.3;
+    // Store previous position for velocity tracking
+    paddle.prevX = paddle.x;
+    paddle.prevY = paddle.y;
 
+    // Smooth follow with responsive feel
+    paddle.x += (mouse.x - paddle.x) * PADDLE_SMOOTHING;
+    paddle.y += (mouse.y - paddle.y) * PADDLE_SMOOTHING;
+
+    // Constrain to player's half
     paddle.x = Math.max(paddle.radius, Math.min(w - paddle.radius, paddle.x));
     paddle.y = Math.max(h / 2 + paddle.radius, Math.min(h - paddle.radius, paddle.y));
+
+    // Calculate player paddle velocity (for physics transfer)
+    paddle.vx = paddle.x - paddle.prevX;
+    paddle.vy = paddle.y - paddle.prevY;
   }, []);
 
   const updateParticles = useCallback(() => {
     const gs = gameStateRef.current;
+
     gs.particles = gs.particles.filter(p => {
       p.x += p.vx;
       p.y += p.vy;
-      p.alpha -= 0.04;
       p.life--;
-      p.vx *= 0.95;
-      p.vy *= 0.95;
-      return p.life > 0 && p.alpha > 0;
+      p.alpha = p.life / p.maxLife;
+      p.vx *= 0.93;
+      p.vy *= 0.93;
+      return p.life > 0;
     });
 
     gs.trailParticles = gs.trailParticles.filter(p => {
       p.life--;
-      p.alpha -= 0.03;
-      return p.life > 0 && p.alpha > 0;
+      p.alpha *= 0.9;
+      return p.life > 0 && p.alpha > 0.01;
     });
+
+    gs.shockwaves = gs.shockwaves.filter(s => {
+      s.radius += (s.maxRadius - s.radius) * 0.15;
+      s.alpha *= 0.88;
+      return s.alpha > 0.02;
+    });
+
+    // Decay screen shake
+    const shake = gs.screenShake;
+    if (shake.intensity > 0.1) {
+      shake.x = (Math.random() - 0.5) * shake.intensity * 2;
+      shake.y = (Math.random() - 0.5) * shake.intensity * 2;
+      shake.intensity *= 0.85;
+    } else {
+      shake.x = 0;
+      shake.y = 0;
+      shake.intensity = 0;
+    }
+
+    // Decay hit power display
+    gs.hitPower *= 0.92;
   }, []);
 
   const draw = useCallback(() => {
@@ -355,10 +574,14 @@ function App() {
     const gs = gameStateRef.current;
     const goalWidth = w * GOAL_WIDTH_RATIO;
     const goalLeft = (w - goalWidth) / 2;
+    const shake = gs.screenShake;
+
+    ctx.save();
+    ctx.translate(shake.x, shake.y);
 
     // Background
     ctx.fillStyle = '#1a1a2e';
-    ctx.fillRect(0, 0, w, h);
+    ctx.fillRect(-5, -5, w + 10, h + 10);
 
     const grad = ctx.createRadialGradient(w / 2, h / 2, 0, w / 2, h / 2, h * 0.6);
     grad.addColorStop(0, '#16213e');
@@ -384,36 +607,59 @@ function App() {
     ctx.stroke();
 
     // Goals
-    ctx.fillStyle = 'rgba(255,107,107,0.15)';
-    ctx.fillRect(goalLeft, 0, goalWidth, 6);
-    ctx.strokeStyle = 'rgba(255,107,107,0.5)';
+    // Top goal (AI's)
+    const goalGradTop = ctx.createLinearGradient(goalLeft, 0, goalLeft + goalWidth, 0);
+    goalGradTop.addColorStop(0, 'rgba(255,107,107,0)');
+    goalGradTop.addColorStop(0.5, 'rgba(255,107,107,0.2)');
+    goalGradTop.addColorStop(1, 'rgba(255,107,107,0)');
+    ctx.fillStyle = goalGradTop;
+    ctx.fillRect(goalLeft, 0, goalWidth, 8);
+
+    ctx.strokeStyle = 'rgba(255,107,107,0.6)';
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.moveTo(goalLeft, 0);
-    ctx.lineTo(goalLeft, 15);
+    ctx.lineTo(goalLeft, 18);
     ctx.stroke();
     ctx.beginPath();
     ctx.moveTo(goalLeft + goalWidth, 0);
-    ctx.lineTo(goalLeft + goalWidth, 15);
+    ctx.lineTo(goalLeft + goalWidth, 18);
     ctx.stroke();
 
-    ctx.fillStyle = 'rgba(0,210,255,0.15)';
-    ctx.fillRect(goalLeft, h - 6, goalWidth, 6);
-    ctx.strokeStyle = 'rgba(0,210,255,0.5)';
+    // Bottom goal (Player's)
+    const goalGradBot = ctx.createLinearGradient(goalLeft, h, goalLeft + goalWidth, h);
+    goalGradBot.addColorStop(0, 'rgba(0,210,255,0)');
+    goalGradBot.addColorStop(0.5, 'rgba(0,210,255,0.2)');
+    goalGradBot.addColorStop(1, 'rgba(0,210,255,0)');
+    ctx.fillStyle = goalGradBot;
+    ctx.fillRect(goalLeft, h - 8, goalWidth, 8);
+
+    ctx.strokeStyle = 'rgba(0,210,255,0.6)';
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.moveTo(goalLeft, h);
-    ctx.lineTo(goalLeft, h - 15);
+    ctx.lineTo(goalLeft, h - 18);
     ctx.stroke();
     ctx.beginPath();
     ctx.moveTo(goalLeft + goalWidth, h);
-    ctx.lineTo(goalLeft + goalWidth, h - 15);
+    ctx.lineTo(goalLeft + goalWidth, h - 18);
     ctx.stroke();
+
+    // Shockwaves
+    gs.shockwaves.forEach(s => {
+      ctx.globalAlpha = s.alpha;
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, s.radius, 0, Math.PI * 2);
+      ctx.stroke();
+    });
+    ctx.globalAlpha = 1;
 
     // Trail particles
     gs.trailParticles.forEach(p => {
-      ctx.globalAlpha = p.alpha * 0.5;
-      ctx.fillStyle = '#fff';
+      ctx.globalAlpha = p.alpha;
+      ctx.fillStyle = p.color;
       ctx.beginPath();
       ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
       ctx.fill();
@@ -422,41 +668,82 @@ function App() {
 
     // Puck
     if (!gs.goalScored || gs.goalTimer % 10 < 7) {
-      const puckGlow = ctx.createRadialGradient(puck.x, puck.y, 0, puck.x, puck.y, puck.radius * 2);
-      puckGlow.addColorStop(0, 'rgba(255,255,255,0.2)');
+      const puckSpeed = Math.sqrt(puck.vx * puck.vx + puck.vy * puck.vy);
+
+      // Puck glow (intensity based on speed)
+      const glowIntensity = Math.min(0.4, puckSpeed * 0.04);
+      const glowColor = puckSpeed > 8 ? 'rgba(255,100,50,' : puckSpeed > 5 ? 'rgba(255,200,50,' : 'rgba(255,255,255,';
+      const puckGlow = ctx.createRadialGradient(puck.x, puck.y, 0, puck.x, puck.y, puck.radius * 3);
+      puckGlow.addColorStop(0, glowColor + glowIntensity + ')');
       puckGlow.addColorStop(1, 'transparent');
       ctx.fillStyle = puckGlow;
       ctx.beginPath();
-      ctx.arc(puck.x, puck.y, puck.radius * 2, 0, Math.PI * 2);
+      ctx.arc(puck.x, puck.y, puck.radius * 3, 0, Math.PI * 2);
       ctx.fill();
 
+      // Puck body with spin visual
+      ctx.save();
+      ctx.translate(puck.x, puck.y);
+      ctx.rotate(puck.spin * 10); // visual rotation from spin
+
       const puckGrad = ctx.createRadialGradient(
-        puck.x - puck.radius * 0.3, puck.y - puck.radius * 0.3, 0,
-        puck.x, puck.y, puck.radius
+        -puck.radius * 0.3, -puck.radius * 0.3, 0,
+        0, 0, puck.radius
       );
       puckGrad.addColorStop(0, '#ffffff');
-      puckGrad.addColorStop(0.7, '#e0e0e0');
-      puckGrad.addColorStop(1, '#aaaaaa');
+      puckGrad.addColorStop(0.6, '#e8e8e8');
+      puckGrad.addColorStop(1, '#999999');
       ctx.fillStyle = puckGrad;
       ctx.beginPath();
-      ctx.arc(puck.x, puck.y, puck.radius, 0, Math.PI * 2);
+      ctx.arc(0, 0, puck.radius, 0, Math.PI * 2);
       ctx.fill();
+
+      // Spin indicator line
+      if (Math.abs(puck.spin) > 0.01) {
+        ctx.strokeStyle = 'rgba(0,0,0,0.2)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(-puck.radius * 0.6, 0);
+        ctx.lineTo(puck.radius * 0.6, 0);
+        ctx.stroke();
+      }
 
       ctx.strokeStyle = 'rgba(0,0,0,0.3)';
       ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(0, 0, puck.radius, 0, Math.PI * 2);
       ctx.stroke();
+
+      ctx.restore();
     }
 
     // Draw paddles
     const drawPaddle = (paddle: Paddle, color: string, darkColor: string) => {
-      const glow = ctx.createRadialGradient(paddle.x, paddle.y, 0, paddle.x, paddle.y, paddle.radius * 2.5);
-      glow.addColorStop(0, color + '33');
+      const paddleSpeed = Math.sqrt(paddle.vx * paddle.vx + paddle.vy * paddle.vy);
+
+      // Motion blur / glow based on paddle speed
+      if (paddleSpeed > 1) {
+        const blurAlpha = Math.min(0.3, paddleSpeed * 0.05);
+        ctx.globalAlpha = blurAlpha;
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(paddle.x - paddle.vx * 2, paddle.y - paddle.vy * 2, paddle.radius * 1.1, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+
+      // Outer glow
+      const glowSize = paddle.radius * (2.5 + paddleSpeed * 0.2);
+      const glow = ctx.createRadialGradient(paddle.x, paddle.y, 0, paddle.x, paddle.y, glowSize);
+      glow.addColorStop(0, color + '40');
+      glow.addColorStop(0.5, color + '15');
       glow.addColorStop(1, 'transparent');
       ctx.fillStyle = glow;
       ctx.beginPath();
-      ctx.arc(paddle.x, paddle.y, paddle.radius * 2.5, 0, Math.PI * 2);
+      ctx.arc(paddle.x, paddle.y, glowSize, 0, Math.PI * 2);
       ctx.fill();
 
+      // Body
       const pGrad = ctx.createRadialGradient(
         paddle.x - paddle.radius * 0.3, paddle.y - paddle.radius * 0.3, 0,
         paddle.x, paddle.y, paddle.radius
@@ -468,35 +755,62 @@ function App() {
       ctx.arc(paddle.x, paddle.y, paddle.radius, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.fillStyle = 'rgba(255,255,255,0.2)';
+      // Inner ring
+      ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+      ctx.lineWidth = 1.5;
       ctx.beginPath();
-      ctx.arc(paddle.x, paddle.y, paddle.radius * 0.5, 0, Math.PI * 2);
+      ctx.arc(paddle.x, paddle.y, paddle.radius * 0.6, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Center dot
+      ctx.fillStyle = 'rgba(255,255,255,0.3)';
+      ctx.beginPath();
+      ctx.arc(paddle.x, paddle.y, paddle.radius * 0.2, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.strokeStyle = 'rgba(255,255,255,0.3)';
+      // Border
+      ctx.strokeStyle = 'rgba(255,255,255,0.4)';
       ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.arc(paddle.x, paddle.y, paddle.radius, 0, Math.PI * 2);
       ctx.stroke();
+
+      // Velocity direction indicator
+      if (paddleSpeed > 2) {
+        const dirX = paddle.vx / paddleSpeed;
+        const dirY = paddle.vy / paddleSpeed;
+        ctx.strokeStyle = color + '60';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(paddle.x, paddle.y);
+        ctx.lineTo(paddle.x + dirX * paddle.radius * 1.5, paddle.y + dirY * paddle.radius * 1.5);
+        ctx.stroke();
+      }
     };
 
-    drawPaddle(player, '#00d2ff', '#0099cc');
-    drawPaddle(ai, '#ff6b6b', '#cc4444');
+    drawPaddle(player, '#00d2ff', '#0077aa');
+    drawPaddle(ai, '#ff6b6b', '#cc3333');
 
-    // Particles
+    // Explosion particles
     gs.particles.forEach(p => {
       ctx.globalAlpha = p.alpha;
       ctx.fillStyle = p.color;
       ctx.beginPath();
-      ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
+      ctx.arc(p.x, p.y, p.radius * (0.5 + p.alpha * 0.5), 0, Math.PI * 2);
       ctx.fill();
     });
     ctx.globalAlpha = 1;
 
     // Border glow
-    ctx.strokeStyle = 'rgba(123, 47, 247, 0.3)';
+    const borderGrad = ctx.createLinearGradient(0, 0, w, 0);
+    borderGrad.addColorStop(0, 'rgba(123, 47, 247, 0.4)');
+    borderGrad.addColorStop(0.5, 'rgba(0, 210, 255, 0.2)');
+    borderGrad.addColorStop(1, 'rgba(123, 47, 247, 0.4)');
+    ctx.strokeStyle = borderGrad;
     ctx.lineWidth = 2;
     ctx.strokeRect(1, 1, w - 2, h - 2);
+
+    ctx.restore();
   }, []);
 
   const gameLoop = useCallback(() => {
@@ -623,12 +937,14 @@ function App() {
     gs.aiScore = 0;
     gs.paused = false;
     gs.goalScored = false;
+    gs.hitPower = 0;
     const newGames = gamesPlayed + 1;
     setGamesPlayed(newGames);
     localStorage.setItem('airHockeyGamesPlayed', newGames.toString());
     setPlayerScore(0);
     setAiScore(0);
     setPaused(false);
+    setLastHitPower(0);
     initGame();
   };
 
@@ -653,10 +969,15 @@ function App() {
           </div>
         </div>
 
-        {/* High score bar */}
-        <div className="flex gap-4 text-xs opacity-60">
+        {/* Stats bar */}
+        <div className="flex gap-4 text-xs opacity-60 items-center">
           <span>🏆 Best: <strong>{highScore}</strong></span>
           <span>🎯 Games: <strong>{gamesPlayed}</strong></span>
+          {lastHitPower > 2 && (
+            <span className="text-[#ffa500] font-bold animate-pulse">
+              💥 Power: {Math.round(lastHitPower)}
+            </span>
+          )}
         </div>
 
         {/* Canvas */}
@@ -670,8 +991,8 @@ function App() {
             <div
               className={`absolute inset-0 pointer-events-none z-[5] animate-[goalFlash_0.6s_ease-out_forwards] ${
                 goalFlash === 'player'
-                  ? 'bg-[radial-gradient(circle,rgba(0,210,255,0.3),transparent_70%)]'
-                  : 'bg-[radial-gradient(circle,rgba(255,107,107,0.3),transparent_70%)]'
+                  ? 'bg-[radial-gradient(circle,rgba(0,210,255,0.4),transparent_70%)]'
+                  : 'bg-[radial-gradient(circle,rgba(255,107,107,0.4),transparent_70%)]'
               }`}
             />
           )}
@@ -722,7 +1043,7 @@ function App() {
 
         {/* Instructions */}
         <div className="text-[0.65rem] opacity-40 text-center mt-1">
-          Mouse/Touch to move paddle • Space to pause • R to restart
+          Move fast to power-hit! • Mouse/Touch to control • Space to pause • R to restart
         </div>
       </div>
     </div>

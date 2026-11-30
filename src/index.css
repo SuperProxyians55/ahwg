@@ -9,8 +9,16 @@
   -webkit-tap-highlight-color: transparent;
 }
 
-body {
+html, body {
   overflow: hidden;
   margin: 0;
   padding: 0;
+  height: 100%;
+  width: 100%;
+  position: fixed;
+}
+
+#root {
+  height: 100%;
+  width: 100%;
 }
